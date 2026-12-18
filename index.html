@@ -4,18 +4,18 @@
     <meta charset="utf-8"/>
     <title>Mesh comparison viewer</title>
 
-    <script type="module" src="https://unpkg.com/@google/model-viewer/dist/model-viewer.min.js"></script>
-    <script async src="https://cdn.jsdelivr.net/npm/es-module-shims@1.6.3/dist/es-module-shims.js"></script>
     <script type="importmap">
     {
       "imports": {
         "three": "https://unpkg.com/three@0.160/build/three.module.js",
         "three/addons/loaders/OBJLoader.js": "https://unpkg.com/three@0.160/examples/jsm/loaders/OBJLoader.js",
         "three/addons/loaders/GLTFLoader.js": "https://unpkg.com/three@0.160/examples/jsm/loaders/GLTFLoader.js",
-        "three/addons/controls/OrbitControls.js": "https://unpkg.com/three@0.160/examples/jsm/controls/OrbitControls.js"
+        "three/addons/controls/OrbitControls.js": "https://unpkg.com/three@0.160/examples/jsm/controls/OrbitControls.js",
+        "@mkkellogg/gaussian-splats-3d": "https://cdn.jsdelivr.net/npm/@mkkellogg/gaussian-splats-3d@0.4.7/build/gaussian-splats-3d.module.js"
       }
     }
     </script>
+    <script type="module" src="https://unpkg.com/@google/model-viewer/dist/model-viewer.min.js"></script>
 
     <style>
       html, body { height:100%; margin:0; }
@@ -63,8 +63,21 @@
       import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
       import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
       import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+      import * as GS from '@mkkellogg/gaussian-splats-3d';
 
-      const GRID_CONFIG = [];
+      // One array per row, one object per cell. Types:
+      //   'model-viewer'  a .glb shown with <model-viewer> (its own materials and colours)
+      //   'three-pc'      a point cloud stored as a .glb (POINTS)
+      //   'three-obj'     a mesh in .obj, flat shaded with its wireframe on top
+      //   'three-splat'   3D Gaussian Splatting in .splat format
+      const GRID_CONFIG = [
+        [
+          { type: 'model-viewer', path: 'assets/daruma_mesh.glb',   label: 'Mesh (vertex colours)' },
+          { type: 'three-pc',     path: 'assets/daruma_points.glb', label: 'Point cloud sampled from the mesh' },
+          { type: 'three-obj',    path: 'assets/daruma_tris.obj',   label: 'Mesh, 4,000 triangles' },
+          { type: 'three-splat',  path: 'assets/daruma.splat',      label: '3D Gaussian Splatting' }
+        ]
+      ];
 
       // ═══════════════════════════════════════════════════════════════
       // BUILD GRID DYNAMICALLY
@@ -88,15 +101,17 @@
         const rowNumbersContainer = document.getElementById("row-numbers");
 
         
+        const columns = Math.max(...GRID_CONFIG.map(row => row.length));
+        gridContainer.style.gridTemplateColumns = `repeat(${columns}, 1fr)`;
+
         GRID_CONFIG.forEach((row, rowIndex) => {
         const num = document.createElement("div");
         num.textContent = rowIndex;
         rowNumbersContainer.appendChild(num);
-          createCell(gridContainer, `r${rowIndex}c0`, row.glb.label, 'model-viewer', row.glb.path);
-          createCell(gridContainer, `r${rowIndex}c1`, row.pointCloud1.label, 'three-pc', row.pointCloud1.path);
-          createCell(gridContainer, `r${rowIndex}c2`, row.obj1.label, 'three-obj', row.obj1.path);
-          createCell(gridContainer, `r${rowIndex}c3`, row.pointCloud2.label, 'three-pc', row.pointCloud2.path);
-          createCell(gridContainer, `r${rowIndex}c4`, row.obj2.label, 'three-obj', row.obj2.path);
+          row.forEach((cell, colIndex) => {
+            createCell(gridContainer, `r${rowIndex}c${colIndex}`, cell.label, cell.type, cell.path);
+          });
+          for (let c = row.length; c < columns; c++) gridContainer.appendChild(document.createElement('div'));
         });
       }
 
@@ -123,6 +138,8 @@
               mountOBJCell(cellId, assetPath);
             } else if (viewerType === 'three-pc') {
               mountPointCell(cellId, assetPath);
+            } else if (viewerType === 'three-splat') {
+              mountSplatCell(cellId, assetPath);
             }
           });
         }
@@ -306,6 +323,74 @@
           tick();
         } catch (error) {
           console.error(`Failed to load ${objUrl}:`, error);
+        }
+      }
+
+      async function mountSplatCell(containerId, url) {
+        const container = document.getElementById(containerId);
+        if (!container) return;
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0xffffff);
+
+        const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 10000);
+        const renderer = new THREE.WebGLRenderer({ antialias: false });
+        renderer.domElement.className = 'three';
+        container.appendChild(renderer.domElement);
+
+        function resizeToContainer() {
+          const w = container.clientWidth || container.offsetWidth;
+          const h = container.clientHeight || container.offsetHeight;
+          if (!w || !h) return;
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+          renderer.setSize(w, h, false);
+        }
+        resizeToContainer();
+        window.addEventListener('resize', resizeToContainer);
+
+        try {
+          // The file is downloaded first: some hosts (GitHub Pages too) send it compressed, and the splat
+          // library would size its buffer from the compressed length. A local blob reports the real size.
+          const buffer = await (await fetch(url)).arrayBuffer();
+
+          // .splat rows are 32 bytes and start with the centre (three floats): used to frame the object
+          const f = new Float32Array(buffer);
+          const box = new THREE.Box3();
+          const p = new THREE.Vector3();
+          for (let i = 0; i + 2 < f.length; i += 8) box.expandByPoint(p.set(f[i], f[i + 1], f[i + 2]));
+          const size = box.getSize(new THREE.Vector3()).length() || 1;
+          const center = box.getCenter(new THREE.Vector3());
+
+          const blobUrl = URL.createObjectURL(new Blob([buffer]));
+          const splats = new GS.DropInViewer({
+            sharedMemoryForWorkers: false,
+            gpuAcceleratedSort: false,
+            sceneRevealMode: GS.SceneRevealMode.Instant
+          });
+          await splats.addSplatScene(blobUrl, {
+            format: GS.SceneFormat.Splat,
+            showLoadingUI: false,
+            splatAlphaRemovalThreshold: 5,
+            position: [-center.x, -center.y, -center.z]
+          });
+          URL.revokeObjectURL(blobUrl);
+          scene.add(splats);
+
+          camera.position.set(0, 0, size * 1.5);
+          camera.lookAt(0, 0, 0);
+
+          const controls = new OrbitControls(camera, renderer.domElement);
+          controls.enableDamping = true;
+
+          function tick() {
+            requestAnimationFrame(tick);
+            controls.update();
+            renderer.render(scene, camera);
+          }
+          tick();
+        } catch (error) {
+          console.error(`Failed to load ${url}:`, error);
         }
       }
 
